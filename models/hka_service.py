@@ -412,6 +412,19 @@ class HKADriver(models.AbstractModel):
             }
         return documento
 
+    # Placeholder buyer names: they identify nobody, so they never travel to the PAC (#2183).
+    _HKA_GENERIC_BUYER_NAMES = (
+        'consumidor final', 'cliente final', 'cliente contado', 'cliente de contado',
+        'a cliente contado', 'contado', 'cf',
+    )
+
+    def _is_generic_buyer_name(self, name):
+        """True when ``name`` is empty or a placeholder. DGI (ficha tecnica PAC 6.4.2): the
+        receptor name of a consumidor final stays empty unless it is the buyer's real name."""
+        import re
+        normalized = ' '.join(re.sub(r'[^a-z0-9]+', ' ', (name or '').lower()).split())
+        return not normalized or normalized in self._HKA_GENERIC_BUYER_NAMES
+
     @staticmethod
     def _sanitize_phone(phone):
         """HKA/DGI ``telefono1``: Panama hyphenated form (NNNN-NNNN mobile, NNN-NNNN
@@ -419,6 +432,10 @@ class HKADriver(models.AbstractModel):
         field is optional, so an implausible number is sent as '' instead."""
         import re
         if not phone:
+            return ''
+        # Letters / extensions ("213-3003 ext 4", "x12") cannot be told apart from the real number
+        # once stripped to digits -> omit (optional field) instead of sending a made-up value.
+        if re.search(r'[A-Za-z#*]', phone):
             return ''
         digits = re.sub(r'[^0-9]', '', phone)
         if digits.startswith('507') and len(digits) in (10, 11):
@@ -445,17 +462,21 @@ class HKADriver(models.AbstractModel):
         # digit (a RUC/cedula can't be sent without a valid dv; '02' doesn't need one).
         loc_complete = bool(buyer.get('state') and buyer.get('distrito') and buyer.get('corregimiento'))
         dv = str(buyer.get('dv') or '').strip()
+        generic_name = self._is_generic_buyer_name(buyer.get('name'))
         if ruc.upper() == 'CF' or (
-            buyer.get('tipo_cliente_fe') == '02' and (not loc_complete or not dv)
+            buyer.get('tipo_cliente_fe') == '02' and (generic_name or not loc_complete or not dv)
         ):
-            return {
+            client = {
                 'tipoClienteFE': '02',
-                'razonSocial': buyer.get('name') or '',
                 'direccion': '',
                 'telefono1': '',
                 'correoElectronico1': '',
                 'pais': 'PA',
             }
+            # razonSocial is omitted (not sent blank or as "CONSUMIDOR FINAL") for a generic buyer.
+            if not generic_name:
+                client['razonSocial'] = buyer['name']
+            return client
         # Extranjero
         if buyer.get('tipo_cliente_fe') == '04':
             tipo_id = buyer.get('tipo_identificacion') or '99'
