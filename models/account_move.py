@@ -426,6 +426,19 @@ class AccountMove(models.Model):
         # If empty after sanitization, return default (also enforcing max length)
         return sanitized.strip() or 'Descuento'[:max_length]
 
+    # Placeholder buyer names: they identify nobody, so they never travel to the PAC (#2183).
+    _HKA_GENERIC_BUYER_NAMES = (
+        'consumidor final', 'cliente final', 'cliente contado', 'cliente de contado',
+        'a cliente contado', 'contado', 'cf',
+    )
+
+    def _hka_is_generic_buyer_name(self, name):
+        """True when ``name`` is empty or a placeholder. DGI (ficha tecnica PAC 6.4.2): the
+        receptor name of a consumidor final stays empty unless it is the buyer's real name."""
+        import re
+        normalized = ' '.join(re.sub(r'[^a-z0-9]+', ' ', (name or '').lower()).split())
+        return not normalized or normalized in self._HKA_GENERIC_BUYER_NAMES
+
     def _sanitize_hka_phone(self, phone, max_length=15):
         """Sanitize a phone number for HKA's telefono field.
 
@@ -443,6 +456,10 @@ class AccountMove(models.Model):
         """
         import re
         if not phone:
+            return ''
+        # Letters / extensions ("213-3003 ext 4", "x12") cannot be told apart from the real number
+        # once stripped to digits -> omit (optional field) instead of sending a made-up value.
+        if re.search(r'[A-Za-z#*]', phone):
             return ''
         digits = re.sub(r'[^0-9]', '', phone)
         # Drop a Panama country code if present (507 + 7 or 8 local digits).
@@ -619,17 +636,21 @@ class AccountMove(models.Model):
         )
         # A '02' without a check digit (dv) also goes here: its RUC/cedula can't be sent
         # without a valid dv, and consumidor final doesn't need one.
+        generic_name = self._hka_is_generic_buyer_name(partner.name)
         if partner.ruc == 'CF' or (
-            partner.tipo_cliente_fe == '02' and (not _loc_complete or not partner.dv)
+            partner.tipo_cliente_fe == '02' and (generic_name or not _loc_complete or not partner.dv)
         ):
-            return {
+            client = {
                 'tipoClienteFE': '02',
-                'razonSocial': partner.name,
                 'direccion': '',
                 'telefono1': '',
                 'correoElectronico1': '',
                 'pais': 'PA',
             }
+            # razonSocial is omitted (not sent blank or as "CONSUMIDOR FINAL") for a generic buyer.
+            if not generic_name:
+                client['razonSocial'] = partner.name
+            return client
         
         # Special case for Extranjero
         if partner.tipo_cliente_fe == '04':
