@@ -439,6 +439,29 @@ class AccountMove(models.Model):
         normalized = ' '.join(re.sub(r'[^a-z0-9]+', ' ', (name or '').lower()).split())
         return not normalized or normalized in self._HKA_GENERIC_BUYER_NAMES
 
+    # Panama personal ID: province (optionally AV/PI/NT) or PE/E/N, then tome and entry.
+    _HKA_CEDULA_PATTERN = r'(?:PE|E|N|(?:1[0-3]|[1-9])(?:-?(?:AV|PI|NT))?)-\d{1,4}-\d{1,6}'
+
+    def _hka_cedula(self, value):
+        """``value`` as a cedula HKA can take for a consumidor final, or ''.
+
+        HKA rejects the WHOLE document for a malformed numeroRUC but accepts junk digits
+        (99999, 000-000-000), so only a well-formed cedula travels (#2183)."""
+        import re
+        cedula = re.sub(r'\s+', '', value or '').upper()
+        if not re.fullmatch(self._HKA_CEDULA_PATTERN, cedula):
+            return ''
+        if any(not part.strip('0') for part in cedula.split('-')[-2:]):
+            return ''
+        return cedula
+
+    def _hka_consumidor_cedula(self):
+        """Cedula of a consumidor final identified by a real name, or ''."""
+        partner = self.partner_id
+        if partner.tipo_cliente_fe != '02' or self._hka_is_generic_buyer_name(partner.name):
+            return ''
+        return self._hka_cedula(partner.ruc)
+
     def _sanitize_hka_phone(self, phone, max_length=15):
         """Sanitize a phone number for HKA's telefono field.
 
@@ -650,6 +673,10 @@ class AccountMove(models.Model):
             # razonSocial is omitted (not sent blank or as "CONSUMIDOR FINAL") for a generic buyer.
             if not generic_name:
                 client['razonSocial'] = partner.name
+            # The buyer's cedula travels without a check digit; HKA then requires tipoContribuyente (1 = natural).
+            cedula = self._hka_consumidor_cedula()
+            if cedula:
+                client.update(numeroRUC=cedula, tipoContribuyente='1')
             return client
         
         # Special case for Extranjero

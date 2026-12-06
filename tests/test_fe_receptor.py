@@ -34,3 +34,21 @@ class TestFeReceptor(AccountTestInvoicingCommon):
         self.assertEqual(clean('507 6689 0060'), '6689-0060')
         self.assertEqual(clean('213-3003 ext 4'), '')
         self.assertEqual(clean('123'), '')
+
+    def test_cedula_of_a_named_consumidor_final_travels_without_dv(self):
+        for ruc in ('8-123-456', 'E-8-123456', 'PE-12-3456', 'N-20-1234', '8-AV-123-456', '1-PI-12-345'):
+            client = self._client(name='Maria Contado Perez', tipo_cliente_fe='02', ruc=ruc)
+            self.assertEqual(client.get('numeroRUC'), ruc)
+            self.assertEqual(client.get('tipoContribuyente'), '1')
+            self.assertNotIn('digitoVerificadorRUC', client)
+
+    def test_placeholder_or_malformed_cedula_is_dropped(self):
+        for ruc in ('99999', '100999', '000-000-000', '0-000-0000', '8-000-000', '8123456', '8-123-456-789-000'):
+            client = self._client(name='Maria Contado Perez', tipo_cliente_fe='02', ruc=ruc)
+            self.assertNotIn('numeroRUC', client, ruc)
+            self.assertNotIn('tipoContribuyente', client, ruc)
+
+    def test_generic_contact_never_sends_a_cedula(self):
+        client = self._client(name='CONSUMIDOR FINAL', tipo_cliente_fe='02', ruc='8-123-456')
+        self.assertNotIn('numeroRUC', client)
+        self.assertNotIn('razonSocial', client)
