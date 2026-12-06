@@ -108,6 +108,9 @@ class ResPartner(models.Model):
                         raise ValidationError(_('La identificación extranjera debe ser alfanumérica '
                                                 '(letras, números, guiones), máximo 20 caracteres'))
                     continue
+                # Cedulas with letters (E-, PE-, N-, AV, PI, NT) are valid Panama IDs (#2183).
+                if self.env['account.move']._hka_cedula(partner.ruc):
+                    continue
                 # Remove hyphens and spaces for validation
                 ruc_clean = partner.ruc.replace('-', '').replace(' ', '')
                 # Extract the base RUC number (before any hyphens)
