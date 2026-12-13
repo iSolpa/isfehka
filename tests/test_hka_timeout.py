@@ -72,6 +72,30 @@ class TestHkaTimeout(AccountTestInvoicingCommon):
         self.assertTrue(logs.output)
         self.assertFalse(any(TOKEN in line for line in logs.output))
 
+    def _send_response(self, response):
+        client = MagicMock()
+        client.service.Enviar.return_value = response
+        Service = type(self.env['hka.service'])
+        with patch.object(Service, 'get_client', return_value=client):
+            return self._service().send_invoice({'documento': {}}, skip_documents=True)
+
+    def test_code_201_without_cufe_is_a_failure(self):
+        # Real HKA answer on 2026-12-13 (#2355), which used to be stored as 'sent'.
+        result = self._send_response(MagicMock(
+            codigo='201', resultado='error', mensaje='Error al procesar solicitud.', cufe=None, qr=None))
+        self.assertFalse(result['success'])
+        self.assertIn('201', result['message'])
+        self.assertIn('CUFE', result['message'])
+
+    def test_code_200_with_empty_cufe_is_a_failure(self):
+        result = self._send_response(MagicMock(codigo='200', mensaje='ok', cufe='', qr=''))
+        self.assertFalse(result['success'])
+
+    def test_code_200_with_cufe_is_a_success(self):
+        result = self._send_response(MagicMock(codigo='200', mensaje='ok', cufe='FE01200000', qr='https://qr'))
+        self.assertTrue(result['success'])
+        self.assertEqual(result['data']['cufe'], 'FE01200000')
+
     def test_timeout_keeps_fiscal_number_on_invoice(self):
         move = self.env['account.move'].create({
             'move_type': 'out_invoice',

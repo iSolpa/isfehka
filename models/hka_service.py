@@ -111,7 +111,21 @@ class HKAService(models.AbstractModel):
                 documento=invoice_data.get('documento', {})  # Get the documento object directly
             )
             result = self._process_response(response)
-            
+
+            # A fiscal invoice exists only if HKA returns a CUFE. On 2026-12-13 HKA answered
+            # codigo 201 "Error al procesar solicitud" with cufe=None; _process_response reads
+            # 201 as success, so five POS sales were marked 'sent' with no CUFE/QR while HKA
+            # had no such document (#2355). Without a CUFE the send failed.
+            if result.get('success') and not (result.get('data') or {}).get('cufe'):
+                codigo = getattr(response, 'codigo', '?')
+                _logger.error('HKA Enviar returned codigo %s without CUFE: %s', codigo, result.get('message'))
+                result = {
+                    'success': False,
+                    'message': _('HKA no autorizó la factura (código %(codigo)s: %(msg)s) y no devolvió '
+                                 'CUFE. El documento no quedó registrado; puede reenviarse.',
+                                 codigo=codigo, msg=result.get('message') or '-'),
+                }
+
             # If invoice was sent successfully, get XML and PDF (unless skipped)
             if result.get('success') and not skip_documents:
                 documento = invoice_data['documento']  # Get first level
