@@ -1,5 +1,6 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError, ValidationError
+from .hka_service import HKATimeoutError
 import base64
 import logging
 import pytz
@@ -300,6 +301,23 @@ class AccountMove(models.Model):
                 self.env.cr.rollback()  # Rollback transaction to ensure draft state
                 raise UserError(result['message'])
 
+        except HKATimeoutError as e:
+            # Outcome unknown: HKA may have registered this number. Do NOT release it to
+            # the pool (the next invoice would reuse it) and keep it on THIS invoice, so a
+            # resend reuses the same number instead of filing the sale twice (#2355).
+            number = reserved_fiscal_number or self.numero_documento_fiscal
+            self.env.cr.rollback()
+            msg = _('%(err)s La venta está guardada. El número fiscal %(num)s quedó reservado '
+                    'para esta factura: antes de reenviarla, confirme en HKA si el documento '
+                    'quedó registrado (si ya existe, use «Registrar documento HKA»).',
+                    err=str(e), num=number)
+            self.write({
+                'hka_status': 'error',
+                'hka_message': msg,
+                'numero_documento_fiscal': number,
+            })
+            self.env.cr.commit()
+            raise UserError(msg)
         except Exception as e:
             # In case of any other error, keep as draft and rollback
             self.write({

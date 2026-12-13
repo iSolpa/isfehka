@@ -1,10 +1,21 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
 import zeep
+from zeep.transports import Transport
+import requests
 import logging
 import base64
 
 _logger = logging.getLogger(__name__)
+
+DEFAULT_REQUEST_TIMEOUT = 20  # seconds; see isfehka.configuration.request_timeout (#2355)
+TOKEN_MASK = '***MASKED***'
+
+
+class HKATimeoutError(UserError):
+    """HKA accepted the request but did not answer in time. The outcome is UNKNOWN:
+    HKA may have registered the document, so the reserved fiscal number must not be
+    handed to another invoice (#2355)."""
 
 class HKAService(models.AbstractModel):
     _name = 'hka.service'
@@ -28,8 +39,12 @@ class HKAService(models.AbstractModel):
         if not wsdl_url:
             raise UserError(_('WSDL URL not configured. Please configure it in Electronic Invoice settings.'))
         
+        timeout = config.request_timeout or DEFAULT_REQUEST_TIMEOUT
         try:
-            return zeep.Client(wsdl=wsdl_url)
+            # timeout = WSDL download, operation_timeout = every SOAP call. Without them a
+            # silent HKA blocks the POS request indefinitely (#2355).
+            return zeep.Client(wsdl=wsdl_url,
+                               transport=Transport(timeout=timeout, operation_timeout=timeout))
         except Exception as e:
             _logger.error('Error creating SOAP client: %s', str(e))
             raise UserError(_('Could not connect to HKA service: %s') % str(e))
@@ -52,7 +67,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA RUC Verification Request: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'tipoRuc': tipo_ruc,
                     'ruc': ruc,
                 })
@@ -84,7 +99,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging (always log, but mask token for non-technical users)
             import json
             log_data = {
-                'tokenEmpresa': credentials['tokenEmpresa'] if self.env.user.has_group('base.group_no_one') else '***MASKED***',
+                'tokenEmpresa': TOKEN_MASK,  # never log credentials (#2355)
                 'documento': invoice_data
             }
             _logger.info('ISFEHKA Request Data: %s', json.dumps(log_data, indent=2, ensure_ascii=False, default=str))
@@ -118,6 +133,12 @@ class HKAService(models.AbstractModel):
                 result['pdf'] = self.get_pdf_document(datos_documento)
             
             return result
+        except requests.exceptions.ReadTimeout as e:
+            # The request reached HKA; only the answer is missing. ConnectTimeout is NOT
+            # caught here: then nothing was sent and the normal failure path is safe.
+            timeout = self._get_configuration().request_timeout or DEFAULT_REQUEST_TIMEOUT
+            _logger.error('Invoice submission timed out after %ss: %s', timeout, str(e))
+            raise HKATimeoutError(_('HKA no respondió en %s segundos.') % timeout)
         except Exception as e:
             _logger.error('Invoice submission error: %s', str(e))
             raise UserError(_('Error sending invoice: %s') % str(e))
@@ -131,7 +152,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA Cancel Request: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'documento': cancel_data
                 })
 
@@ -162,7 +183,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA PDF Request Data: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'datosDocumento': datos_documento
                 })
 
@@ -205,7 +226,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA XML Request Data: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'datosDocumento': datos_documento
                 })
 

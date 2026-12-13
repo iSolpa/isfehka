@@ -46,12 +46,25 @@ class IsfehkaConfiguration(models.Model):
         ('08', 'Factura de Zona Franca'),
         ('09', 'Factura de Reembolso')
     ], string='Tipo de Documento por Defecto', default='01')
+    request_timeout = fields.Integer(
+        string='Tiempo máximo de espera HKA (s)',
+        default=20,
+        help='Segundos que se espera la respuesta de HKA antes de abandonar el envío. '
+             'Evita que el POS quede bloqueado si HKA no responde. Medido en producción '
+             '(#2355): mediana 1.2 s, p99 4.8 s, máximo normal 16.6 s.'
+    )
     next_number = fields.Char(
         string='Próximo Número Fiscal',
         default='0000000001',
         copy=False,
         help='Número fiscal a utilizar en la siguiente emisión (10 dígitos).'
     )
+    @api.constrains('request_timeout')
+    def _check_request_timeout(self):
+        for rec in self:
+            if rec.request_timeout and not 5 <= rec.request_timeout <= 300:
+                raise ValidationError(_('El tiempo de espera de HKA debe estar entre 5 y 300 segundos.'))
+
     company_ids = fields.One2many(
         'res.company',
         'hka_configuration_id',
