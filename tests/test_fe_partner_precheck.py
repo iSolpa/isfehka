@@ -210,3 +210,26 @@ class TestFePrecheck(AccountTestInvoicingCommon):
         with self._patch_send():
             move.with_context(isfehka_skip_precheck=True).action_post()
         self.assertEqual(move.state, 'posted')
+
+
+@tagged('post_install', '-at_install')
+class TestFePartnerDefaultsWrite(AccountTestInvoicingCommon):
+
+    def test_ruc_written_on_existing_natural_company(self):
+        """Partner 48 as it was: a company left Natural, RUC written later by RPC."""
+        p = self.env['res.partner'].create({'name': 'OSTEOMED, INC.', 'is_company': True,
+                                            'tipo_contribuyente': '1'})
+        p.write({'ruc': JURIDICO_RUC, 'dv': '33'})
+        self.assertEqual((p.tipo_contribuyente, p.tipo_cliente_fe), ('2', '01'))
+
+    def test_cedula_company_is_not_upgraded(self):
+        p = self.env['res.partner'].create({'name': 'Juan Perez', 'is_company': True,
+                                            'tipo_contribuyente': '1'})
+        p.write({'ruc': '8-123-456'})
+        self.assertEqual(p.tipo_contribuyente, '1')
+
+    def test_unrelated_write_does_not_retype(self):
+        p = self.env['res.partner'].create({'name': 'ACME, S.A.', 'is_company': True,
+                                            'tipo_contribuyente': '1', 'ruc': JURIDICO_RUC})
+        p.write({'phone': '6000-0000'})
+        self.assertEqual(p.tipo_contribuyente, '1')

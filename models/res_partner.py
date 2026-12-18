@@ -279,9 +279,11 @@ class ResPartner(models.Model):
                 vals['ruc_verified'] = False
             if 'ruc_verification_date' not in vals:
                 vals['ruc_verification_date'] = False
+        # The core write may consume keys of ``vals`` (is_company...): keep our own copy.
+        orig_vals = dict(vals)
         res = super().write(vals)
-        if any(f in vals for f in self._FE_TRIGGER_FIELDS) and not self.env.context.get('isfehka_no_fe_defaults'):
-            self._isfehka_fill_fe_defaults(vals)
+        if any(f in orig_vals for f in self._FE_TRIGGER_FIELDS) and not self.env.context.get('isfehka_no_fe_defaults'):
+            self._isfehka_fill_fe_defaults(orig_vals)
         return res
 
     def _isfehka_fill_fe_defaults(self, vals):
@@ -290,12 +292,14 @@ class ResPartner(models.Model):
         never touches a verified RUC's tipo_contribuyente."""
         for partner in self:
             upd = {}
-            became_company = self._isfehka_vals_is_company(vals) and partner.is_company
-            if ('tipo_contribuyente' not in vals and became_company
-                    and partner.tipo_contribuyente != '2' and not partner.ruc_verified):
-                tipo = self._isfehka_infer_tipo_contribuyente(True, partner.ruc)
-                if tipo != partner.tipo_contribuyente:
-                    upd['tipo_contribuyente'] = tipo
+            # Judge by the record, not by vals: the core may write is_company in a
+            # separate call from ruc. Only ever upgrades Natural -> Jurídico, for an
+            # unverified company whose RUC is not a cedula.
+            if ('tipo_contribuyente' not in vals and partner.is_company
+                    and partner.tipo_contribuyente == '1' and not partner.ruc_verified
+                    and any(f in vals for f in ('ruc', 'is_company', 'company_type'))
+                    and self._isfehka_infer_tipo_contribuyente(True, partner.ruc) == '2'):
+                upd['tipo_contribuyente'] = '2'
             if 'tipo_cliente_fe' not in vals:
                 tipo = upd.get('tipo_contribuyente', partner.tipo_contribuyente)
                 derived = self._isfehka_derive_tipo_cliente_fe(
