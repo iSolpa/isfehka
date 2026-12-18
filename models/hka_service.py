@@ -277,6 +277,7 @@ class HKAService(models.AbstractModel):
             else:
                 return {
                     'success': False,
+                    'code': response.codigo,
                     'message': getattr(response, 'mensaje', 'Error processing request')
                 }
 

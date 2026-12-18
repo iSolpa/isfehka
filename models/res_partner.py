@@ -1,5 +1,9 @@
+import logging
+
 from odoo import models, fields, api, _
 from odoo.exceptions import ValidationError, UserError
+
+_logger = logging.getLogger(__name__)
 
 class ResPartner(models.Model):
     _inherit = 'res.partner'
@@ -120,6 +124,12 @@ class ResPartner(models.Model):
                 if len(base_ruc) < 1 or len(base_ruc) > 20:
                     raise ValidationError(_('El número base del RUC debe tener entre 1 y 20 dígitos'))
 
+    @api.model
+    def _isfehka_is_not_registered(self, result):
+        """HKA/DGI answer for a RUC unknown under the tipoRuc sent (codigo 102,
+        mensaje '|0640 - CONTRIBUYENTE NO INSCRITO|')."""
+        return '0640' in str(result.get('message') or '')
+
     def action_verify_ruc(self):
         """Verify RUC with HKA service"""
         self.ensure_one()
@@ -163,14 +173,31 @@ class ResPartner(models.Model):
             raise UserError(_('Por favor ingrese el RUC y tipo de contribuyente'))
 
         hka_service = self.env['hka.service']
-        result = hka_service.verify_ruc(self.ruc, self.tipo_contribuyente)
+        tipo = self.tipo_contribuyente
+        result = hka_service.verify_ruc(self.ruc, tipo)
+        if not result['success'] and self._isfehka_is_not_registered(result):
+            # "0640 CONTRIBUYENTE NO INSCRITO" also means "not registered with THIS
+            # tipoRuc": a company stored as Natural (or the reverse) fails with a valid
+            # RUC. Try the other type once and keep it if DGI accepts it (#2414).
+            other = '2' if tipo == '1' else '1'
+            retry = hka_service.verify_ruc(self.ruc, other)
+            if retry['success']:
+                _logger.info('isfehka: RUC %s of partner %s verified as tipoRuc %s (was %s)',
+                             self.ruc, self.id, other, tipo)
+                result, tipo = retry, other
 
         if result['success']:
-            self.write({
+            vals = {
                 'ruc_verified': True,
                 'ruc_verification_date': fields.Datetime.now(),
                 'dv': result['data'].get('dv', ''),
-            })
+            }
+            if tipo != self.tipo_contribuyente:
+                vals['tipo_contribuyente'] = tipo
+                vals['tipo_cliente_fe'] = '01'
+            elif not self.tipo_cliente_fe:
+                vals['tipo_cliente_fe'] = '01'
+            self.write(vals)
             return {
                 'type': 'ir.actions.client',
                 'tag': 'display_notification',
@@ -180,14 +207,68 @@ class ResPartner(models.Model):
                     'type': 'success',
                 }
             }
-        else:
-            raise UserError(result['message'])
+        if self._isfehka_is_not_registered(result):
+            raise UserError(_('%(msg)s\nSe consultó el RUC %(ruc)s como Natural y como Jurídico y la DGI '
+                              'no lo reconoce con ninguno. Revise el RUC contra la constancia de la DGI.',
+                              msg=(result['message'] or '').strip(' |\r\n'), ruc=self.ruc))
+        raise UserError(result['message'])
+
+    # --- FE defaults for contacts created/edited outside the form (#2414) ---------
+    # The onchanges above only run in the form view. A contact created by RPC/import
+    # kept tipo_contribuyente='1' (the default) and an empty tipo_cliente_fe, so an
+    # S.A./INC. was verified as Natural and DGI answered "0640 CONTRIBUYENTE NO INSCRITO".
+    # The form always sends both fields, so these only fill what the caller left out.
+
+    _FE_TRIGGER_FIELDS = ('ruc', 'tipo_contribuyente', 'is_company', 'company_type', 'country_id')
+
+    @api.model
+    def _isfehka_vals_is_company(self, vals, default=False):
+        if 'company_type' in vals:
+            return vals['company_type'] == 'company'
+        if 'is_company' in vals:
+            return bool(vals['is_company'])
+        return default
+
+    @api.model
+    def _isfehka_infer_tipo_contribuyente(self, is_company, ruc):
+        """'2' (Jurídico) for a company whose RUC is not a personal cedula, else '1'."""
+        if not is_company:
+            return '1'
+        if ruc and self.env['account.move']._hka_cedula(ruc):
+            return '1'  # persona natural con aviso de operación: RUC = cédula
+        return '2'
+
+    @api.model
+    def _isfehka_derive_tipo_cliente_fe(self, tipo_contribuyente, ruc, country, current=False):
+        """Same rule as _onchange_country_id + _onchange_contribuyente_data."""
+        if country and country.code != 'PA':
+            return '04'
+        if current == '04':
+            return current
+        if ruc == 'CF':
+            return '02'
+        if tipo_contribuyente == '2' or ruc:
+            return '01'
+        return current
 
     @api.model_create_multi
     def create(self, vals_list):
+        default_country = self._fields['country_id'].default(self) if self._fields['country_id'].default else False
         for vals in vals_list:
             if vals.get('ruc'):
                 vals['ruc'] = vals['ruc'].strip()
+            ruc = vals.get('ruc') or False
+            if 'tipo_contribuyente' not in vals and self._isfehka_vals_is_company(vals):
+                vals['tipo_contribuyente'] = self._isfehka_infer_tipo_contribuyente(True, ruc)
+            if 'tipo_cliente_fe' not in vals:
+                country = (self.env['res.country'].browse(vals['country_id']) if vals.get('country_id')
+                           else (default_country if 'country_id' not in vals else False))
+                if isinstance(country, int):
+                    country = self.env['res.country'].browse(country)
+                tipo = vals.get('tipo_contribuyente') or self._fields['tipo_contribuyente'].default(self)
+                derived = self._isfehka_derive_tipo_cliente_fe(tipo, ruc, country)
+                if derived:
+                    vals['tipo_cliente_fe'] = derived
         return super().create(vals_list)
 
     def write(self, vals):
@@ -198,4 +279,30 @@ class ResPartner(models.Model):
                 vals['ruc_verified'] = False
             if 'ruc_verification_date' not in vals:
                 vals['ruc_verification_date'] = False
-        return super().write(vals) 
+        res = super().write(vals)
+        if any(f in vals for f in self._FE_TRIGGER_FIELDS) and not self.env.context.get('isfehka_no_fe_defaults'):
+            self._isfehka_fill_fe_defaults(vals)
+        return res
+
+    def _isfehka_fill_fe_defaults(self, vals):
+        """After a write that did not set them explicitly, fill tipo_contribuyente /
+        tipo_cliente_fe per record. Never overrides an explicit value in ``vals``,
+        never touches a verified RUC's tipo_contribuyente."""
+        for partner in self:
+            upd = {}
+            became_company = self._isfehka_vals_is_company(vals) and partner.is_company
+            if ('tipo_contribuyente' not in vals and became_company
+                    and partner.tipo_contribuyente != '2' and not partner.ruc_verified):
+                tipo = self._isfehka_infer_tipo_contribuyente(True, partner.ruc)
+                if tipo != partner.tipo_contribuyente:
+                    upd['tipo_contribuyente'] = tipo
+            if 'tipo_cliente_fe' not in vals:
+                tipo = upd.get('tipo_contribuyente', partner.tipo_contribuyente)
+                derived = self._isfehka_derive_tipo_cliente_fe(
+                    tipo, partner.ruc, partner.country_id, partner.tipo_cliente_fe)
+                if derived and derived != partner.tipo_cliente_fe and (
+                        not partner.tipo_cliente_fe or derived == '04'):
+                    upd['tipo_cliente_fe'] = derived
+            if upd:
+                super(ResPartner, partner.with_context(isfehka_no_fe_defaults=True)).write(upd)
+

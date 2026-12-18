@@ -3,6 +3,7 @@ from odoo.exceptions import UserError, ValidationError
 from datetime import datetime, timedelta
 import pytz
 import base64
+from markupsafe import Markup
 import logging
 
 _logger = logging.getLogger(__name__)
@@ -140,13 +141,22 @@ class AccountMove(models.Model):
         - Subscription renewals
         - Any other automated invoicing flow
         """
-        res = super()._post(soft)
-        for move in res.filtered(
-            lambda m: m.move_type in ('out_invoice', 'out_refund')
-            and m.hka_status != 'sent'
-            and m.company_id.hka_auto_send_on_post
-            and m.tipo_documento
-        ):
+        moves = self
+        if not self.env.context.get('isfehka_skip_precheck'):
+            blocked = self._hka_precheck_blocked(soft)
+            if blocked:
+                if self.env.context.get('recurring_automatic'):
+                    # Subscription cron: an exception here is rolled back together with any
+                    # note we leave, and the cron then skips the contract silently while the
+                    # draft exists. So keep these drafts unposted, say why on the invoice and
+                    # let the contract stay in payment exception (#2414).
+                    for move, errors in blocked:
+                        move._hka_precheck_annotate(errors)
+                    moves = self - self.browse([m.id for m, _e in blocked])
+                else:
+                    raise UserError(self._hka_precheck_message(blocked))
+        res = super(AccountMove, moves)._post(soft)
+        for move in res.filtered(lambda m: m._hka_should_auto_send()):
             # For POS invoices, apply tipo_documento/naturaleza from POS config
             if hasattr(move, 'pos_order_ids') and move.pos_order_ids:
                 pos_order = move.pos_order_ids[0]
@@ -171,6 +181,59 @@ class AccountMove(models.Model):
                     'hka_message': str(e),
                 })
         return res
+
+    # --- FE pre-check before posting (#2414) -----------------------------------------
+    # _validate_hka_data used to run only inside _send_to_hka, AFTER super()._post: an
+    # invoice whose customer lacked provincia/distrito/corregimiento got posted, HKA
+    # rejected it, and it stayed posted without CUFE (INV/2026/00136). The same check now
+    # runs before posting for every invoice that would be auto-sent. POS invoices are
+    # excluded: a POS sale must never be blocked (Talamanca), and _send_to_hka already
+    # keeps the sale when the FE fails.
+
+    def _hka_should_auto_send(self):
+        self.ensure_one()
+        return (self.move_type in ('out_invoice', 'out_refund')
+                and self.hka_status != 'sent'
+                and self.company_id.hka_auto_send_on_post
+                and self.tipo_documento)
+
+    def _hka_is_pos_invoice(self):
+        self.ensure_one()
+        return bool('pos_order_ids' in self._fields and self.pos_order_ids)
+
+    def _hka_precheck_blocked(self, soft=True):
+        """[(move, [errors])] for the drafts in self that would be posted now, then
+        auto-sent to HKA, and that HKA would refuse for missing data."""
+        today = fields.Date.context_today(self)
+        blocked = []
+        for move in self:
+            if move.state != 'draft' or not move._hka_should_auto_send() or move._hka_is_pos_invoice():
+                continue
+            if soft and move.date and move.date > today:
+                continue  # becomes auto_post; checked again when the cron posts it
+            errors = move._hka_validation_errors()
+            if errors:
+                blocked.append((move, errors))
+        return blocked
+
+    def _hka_precheck_message(self, blocked):
+        parts = []
+        for move, errors in blocked:
+            label = move.name if move.name and move.name != '/' else _('Factura borrador (id %s)', move.id)
+            parts.append(_('%(inv)s — cliente %(partner)s:', inv=label, partner=move.partner_id.display_name)
+                         + '\n' + '\n'.join('  • %s' % e for e in errors))
+        return _('No se puede confirmar: la factura electrónica sería rechazada por HKA y quedaría '
+                 'publicada sin CUFE. Corrija el contacto y vuelva a confirmar.') + '\n\n' + '\n\n'.join(parts)
+
+    def _hka_precheck_annotate(self, errors):
+        self.ensure_one()
+        text = _('Factura no confirmada: la factura electrónica sería rechazada por HKA.') + '\n' + '\n'.join(errors)
+        self.write({'hka_status': 'error', 'hka_message': text})
+        self.message_post(body=Markup('<p>%s</p><ul>%s</ul>') % (
+            _('Factura no confirmada automáticamente: la factura electrónica sería rechazada por HKA. '
+              'Corrija el contacto y confírmela a mano.'),
+            Markup('').join(Markup('<li>%s</li>') % e for e in errors)))
+        _logger.warning('isfehka pre-check kept %s in draft: %s', self.id, '; '.join(map(str, errors)))
 
     @api.model
     def _parse_hka_datetime(self, value):
@@ -1070,12 +1133,25 @@ class AccountMove(models.Model):
     def _validate_hka_data(self):
         """Validate required data before sending to HKA"""
         self.ensure_one()
+        errors = self._hka_validation_errors()
+        if errors:
+            raise ValidationError('\n'.join(errors))
+        partner = self.partner_id
+        if partner.tipo_cliente_fe == '04':
+            # Mark the partner as verified for Extranjero clients if all validations pass
+            partner.ruc_verified = True
+            partner.ruc_verification_date = fields.Datetime.now()
+
+    def _hka_validation_errors(self):
+        """Errors that would stop the document at _send_to_hka, without writing anything.
+        Shared by _validate_hka_data and the pre-post check (#2414)."""
+        self.ensure_one()
         partner = self.partner_id
         errors = []
 
         # Validate move type
         if self.move_type not in ('out_invoice', 'out_refund'):
-            raise ValidationError(_('Solo se pueden enviar facturas de cliente y notas de crédito a HKA.'))
+            return [_('Solo se pueden enviar facturas de cliente y notas de crédito a HKA.')]
 
         # Validate HKA document fields
         if not self.tipo_documento:
@@ -1101,26 +1177,21 @@ class AccountMove(models.Model):
 
         # Special validation for Consumidor Final and Extranjero
         if partner.tipo_cliente_fe in ['02', '04']:
+            if partner.tipo_cliente_fe == '02':
+                # Historical behaviour, kept on purpose: for consumidor final the checks
+                # above are not enforced (POS walk-in sales depend on it).
+                return []
             if not self.invoice_line_ids:
                 errors.append(_('La factura debe tener al menos una línea.'))
-            
-            # Additional validations for Extranjero
-            if partner.tipo_cliente_fe == '04':
-                if not partner.ruc:
-                    errors.append(_('El número de identificación extranjera es requerido.'))
-                if not partner.name:
-                    errors.append(_('La razón social del cliente es requerida.'))
-                if not partner.country_id:
-                    errors.append(_('El país es requerido.'))
-                if not partner.tipo_identificacion:
-                    errors.append(_('El tipo de identificación del cliente extranjero es requerido.'))
-                
-                if errors:
-                    raise ValidationError('\n'.join(errors))
-                # Mark the partner as verified for Extranjero clients if all validations pass
-                partner.ruc_verified = True
-                partner.ruc_verification_date = fields.Datetime.now()
-            return
+            if not partner.ruc:
+                errors.append(_('El número de identificación extranjera es requerido.'))
+            if not partner.name:
+                errors.append(_('La razón social del cliente es requerida.'))
+            if not partner.country_id:
+                errors.append(_('El país es requerido.'))
+            if not partner.tipo_identificacion:
+                errors.append(_('El tipo de identificación del cliente extranjero es requerido.'))
+            return errors
 
         # Regular validation
         if not partner.tipo_contribuyente:
@@ -1135,7 +1206,7 @@ class AccountMove(models.Model):
             errors.append(_('La razón social del cliente es requerida.'))
         if not partner.street:
             errors.append(_('La dirección del cliente es requerida.'))
-    
+
         # Validate location data
         if not partner.state_id:
             errors.append(_('La provincia del cliente es requerida.'))
@@ -1148,8 +1219,7 @@ class AccountMove(models.Model):
         if not self.invoice_line_ids:
             errors.append(_('La factura debe tener al menos una línea.'))
 
-        if errors:
-            raise ValidationError('\n'.join(errors))
+        return errors
 
     def _needs_documents(self):
         """Check if the invoice needs PDF or XML documents"""
