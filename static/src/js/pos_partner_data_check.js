@@ -18,8 +18,8 @@ export class PartnerDataPopup extends ConfirmPopup {
             <div class="modal-header"><h4 class="modal-title title drag-handle">Faltan datos para la factura</h4></div>
             <main class="modal-body text-start">
                 <p>Cliente: <b t-esc="props.partnerName"/></p>
-                <ul><li t-foreach="props.missing" t-as="item" t-key="item" t-esc="item"/></ul>
-                <p class="mb-0">Complete los datos, o cambie el cliente a CONSUMIDOR FINAL.</p>
+                <p t-foreach="props.missing" t-as="item" t-key="item" class="mb-1">• <t t-esc="item"/></p>
+                <p class="mt-3 mb-0">Complete los datos, o cambie el cliente a CONSUMIDOR FINAL.</p>
             </main>
             <footer class="footer modal-footer">
                 <div class="button confirm btn btn-lg btn-primary" t-on-click="confirm">Editar cliente</div>

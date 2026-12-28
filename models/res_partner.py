@@ -58,9 +58,9 @@ def hka_receptor_issues(partner, is_cedula):
     if not partner.dv:
         issues.append(_('DV (sale solo al verificar el RUC)'))
     if not partner.street:
-        issues.append(_('Dirección (Street / Calle)'))
+        issues.append(_('Dirección (campo Calle)'))
     if not partner.state_id:
-        issues.append(_('Provincia'))
+        issues.append(_('Provincia (campo Estado)'))
     if not partner.l10n_pa_distrito_id:
         issues.append(_('Distrito'))
     if not partner.l10n_pa_corregimiento_id:
