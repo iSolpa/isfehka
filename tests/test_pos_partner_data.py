@@ -25,6 +25,7 @@ class TestPosPartnerData(TransactionCase):
             self.assertIn(word, contributor)
         self.assertIn('pasaporte', ' '.join(self._missing(tipo_cliente_fe='04')))
         self.assertIn('Panamá', ' '.join(self._missing(tipo_cliente_fe='04', ruc='X1', tipo_identificacion='01')))
+        self.assertIn('cédula panameña', ' '.join(self._missing(tipo_cliente_fe='04', ruc='E-8-1234', tipo_identificacion='01')))
         self.assertIn('NT', ' '.join(self._missing(
             tipo_cliente_fe='04', ruc='13-NT-2-123456', country_id=self.env.ref('base.co').id)))
         self.assertIn('Correo', ' '.join(self._missing(tipo_cliente_fe='02', email='a@hotmail,com')))

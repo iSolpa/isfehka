@@ -35,7 +35,10 @@ def hka_receptor_issues(partner, is_cedula):
             issues.append(_('País'))
         elif partner.tipo_identificacion == '01' and partner.country_id.code == 'PA':
             # HKA: "El campo paisExtranjero es requerido".
-            issues.append(_('País del pasaporte (está como Panamá)'))
+            if is_cedula(ruc):
+                issues.append(_('Tiene cédula panameña: cambie Tipo Cliente FE a Consumidor Final'))
+            else:
+                issues.append(_('País del pasaporte (está como Panamá)'))
         if 'NT' in ruc.upper() and is_cedula(ruc):
             # HKA 1622: an NT number is a Panama taxpayer, never an Extranjero receiver.
             issues.append(_('El número es de un contribuyente panameño (NT): cambie Tipo Cliente FE a Contribuyente'))
