@@ -28,6 +28,10 @@
                                 <label string="Operation Nature" for="hka_naturaleza_operacion" class="col-lg-3 o_light_label"/>
                                 <field name="hka_naturaleza_operacion"/>
                             </div>
+                            <div class="row mt8">
+                                <label for="hka_check_partner_data" class="col-lg-9 o_light_label"/>
+                                <field name="hka_check_partner_data"/>
+                            </div>
                         </div>
                     </div>
                 </div>

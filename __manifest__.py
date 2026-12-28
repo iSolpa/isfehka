@@ -1,6 +1,6 @@
 {
     'name': 'Panama Electronic Invoicing - HKA Integration',
-    'version': '17.0.1.0.38',
+    'version': '17.0.1.0.39',
     'category': 'Accounting/Localizations',
     'summary': 'Electronic Invoicing Integration for Panama with HKA',
     'description': """
@@ -44,6 +44,7 @@
     'assets': {
         'point_of_sale._assets_pos': [
             'isfehka/static/src/js/pos_partner_extension.js',
+            'isfehka/static/src/js/pos_partner_data_check.js',
             'isfehka/static/src/xml/pos_partner_extension.xml',
         ],
     },

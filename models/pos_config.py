@@ -37,6 +37,14 @@ class PosConfig(models.Model):
     ], string='Naturaleza de Operación por Defecto', default='01', required=True,
         help='Naturaleza de operación por defecto para facturas generadas desde este punto de venta')
 
+    hka_check_partner_data = fields.Boolean(
+        string='Revisar datos del cliente antes de cobrar',
+        default=False,
+        help='Si la orden lleva factura y al cliente le faltan datos para la factura '
+             'electrónica, la caja no deja cobrar y dice qué falta. No aplica a devoluciones '
+             'y, sin conexión con el servidor, deja pasar la venta.'
+    )
+
     @api.constrains('hka_pos_code')
     def _check_hka_pos_code(self):
         for config in self:

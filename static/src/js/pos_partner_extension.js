@@ -339,6 +339,18 @@ patch(PartnerDetailsEdit.prototype, {
             return false;
         }
 
+        // «CF» needs no lookup: complete it here. It used to be saved without type, DV or
+        // verification when the cashier skipped «Verificar», and HKA then refused the sale (#2358).
+        if ((processedChanges.ruc || '').trim().toUpperCase() === 'CF') {
+            Object.assign(processedChanges, {
+                ruc: 'CF',
+                dv: '00',
+                tipo_cliente_fe: '02',
+                ruc_verified: true,
+                ruc_verification_date: this.formatDateTime(new Date()),
+            });
+        }
+
         // Validate required fields for facturación electrónica when RUC is present
         if (processedChanges.ruc && processedChanges.ruc !== 'CF') {
             if (!processedChanges.ruc_verified) {

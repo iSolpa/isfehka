@@ -1,5 +1,69 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import ValidationError, UserError
+import re
+
+
+def hka_receptor_issues(partner, is_cedula):
+    """What stops HKA from accepting an invoice for ``partner``: list of short Spanish texts
+    a cashier can act on, empty when the data is complete (#2358).
+
+    Read-only mirror of account.move._validate_hka_data and _prepare_hka_client_data; keep the
+    three in step. ``is_cedula`` is account.move._hka_cedula, passed in so the rule also runs
+    outside Odoo (see the #2358 backtest)."""
+    ruc = (partner.ruc or '').strip()
+    tipo = partner.tipo_cliente_fe
+    if ruc == 'CF':
+        if tipo == '02':
+            return []
+        return [_('Está como «CF» pero le falta el Tipo Cliente FE: abra el cliente y presione Guardar')]
+
+    issues = []
+    if not partner.name:
+        issues.append(_('Nombre o razón social'))
+    # HKA rejects the whole document for a malformed e-mail ("correoElectronico1 es inválido").
+    if partner.email and not re.fullmatch(r'[^@\s,;]+@[^@\s,;]+\.[^@\s,;.]+', partner.email.strip()):
+        issues.append(_('Correo mal escrito (corríjalo o bórrelo)'))
+
+    if not tipo:
+        issues.append(_('Tipo Cliente FE'))
+    if tipo == '04':
+        if not ruc:
+            issues.append(_('Número de pasaporte o identificación (va en el campo RUC)'))
+        if not partner.tipo_identificacion:
+            issues.append(_('Tipo de identificación extranjera'))
+        if not partner.country_id:
+            issues.append(_('País'))
+        elif partner.tipo_identificacion == '01' and partner.country_id.code == 'PA':
+            # HKA: "El campo paisExtranjero es requerido".
+            issues.append(_('País del pasaporte (está como Panamá)'))
+        if 'NT' in ruc.upper() and is_cedula(ruc):
+            # HKA 1622: an NT number is a Panama taxpayer, never an Extranjero receiver.
+            issues.append(_('El número es de un contribuyente panameño (NT): cambie Tipo Cliente FE a Contribuyente'))
+        return issues
+
+    if tipo == '02':
+        # A consumidor final needs no RUC, DV, address or verification: HKA accepts it with the
+        # name alone, and _validate_hka_data returns before raising for this type.
+        return issues
+
+    if not partner.tipo_contribuyente:
+        issues.append(_('Tipo Contribuyente (Natural o Jurídico)'))
+    if not ruc:
+        issues.append(_('RUC o cédula'))
+    elif not partner.ruc_verified:
+        issues.append(_('RUC sin verificar: presione Verificar'))
+    if not partner.dv:
+        issues.append(_('DV (sale solo al verificar el RUC)'))
+    if not partner.street:
+        issues.append(_('Dirección (Street / Calle)'))
+    if not partner.state_id:
+        issues.append(_('Provincia'))
+    if not partner.l10n_pa_distrito_id:
+        issues.append(_('Distrito'))
+    if not partner.l10n_pa_corregimiento_id:
+        issues.append(_('Corregimiento'))
+    return issues
+
 
 class ResPartner(models.Model):
     _inherit = 'res.partner'
@@ -119,6 +183,11 @@ class ResPartner(models.Model):
                     raise ValidationError(_('El RUC debe contener solo números, guiones y espacios'))
                 if len(base_ruc) < 1 or len(base_ruc) > 20:
                     raise ValidationError(_('El número base del RUC debe tener entre 1 y 20 dígitos'))
+
+    def hka_pos_missing_data(self):
+        """Called by the POS before charging an invoiced order. Never writes."""
+        self.ensure_one()
+        return hka_receptor_issues(self, self.env['account.move']._hka_cedula)
 
     def action_verify_ruc(self):
         """Verify RUC with HKA service"""
