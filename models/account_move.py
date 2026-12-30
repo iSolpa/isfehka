@@ -1,5 +1,6 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError, ValidationError
+from .hka_service import HKAUnknownOutcomeError
 from datetime import datetime, timedelta
 import pytz
 import base64
@@ -273,12 +274,14 @@ class AccountMove(models.Model):
                 raise UserError(_('No se pudo obtener el próximo número fiscal.'))
             self.numero_documento_fiscal = reserved_fiscal_number
 
+        accepted = False
         try:
             hka_service = self.env['hka.service']
             invoice_data = self._prepare_hka_data()
             result = hka_service.send_invoice(invoice_data)
 
             if result['success']:
+                accepted = True
                 # First save the basic response data
                 self.env.cr.commit()  # Commit the transaction to ensure we don't lose the CUFE
                 # Parse the authorization date from HKA response
@@ -337,6 +340,22 @@ class AccountMove(models.Model):
                 self.env.cr.rollback()  # Rollback transaction to ensure draft state
                 raise UserError(result['message'])
 
+        except HKAUnknownOutcomeError as e:
+            # HKA may have registered this number. Do NOT release it (the next invoice would
+            # reuse it) and keep it on THIS invoice, so a resend uses the same number instead
+            # of filing the sale twice (#2355).
+            number = reserved_fiscal_number or self.numero_documento_fiscal
+            self.env.cr.rollback()
+            msg = _('%(err)s El número fiscal %(num)s quedó reservado para esta factura: antes '
+                    'de reenviarla, confirme en HKA si el documento quedó registrado (si ya '
+                    'existe, use «Registrar documento HKA»).', err=str(e), num=number)
+            self.write({
+                'hka_status': 'error',
+                'hka_message': msg,
+                'numero_documento_fiscal': number,
+            })
+            self.env.cr.commit()
+            raise UserError(msg) from e
         except Exception as e:
             # In case of any other error, keep as draft and rollback
             self.write({
@@ -346,7 +365,11 @@ class AccountMove(models.Model):
             self.env.cr.rollback()  # Rollback transaction to ensure draft state
             # Return the reserved fiscal number to the pool so a rejected send does not
             # leave a permanent gap in the sequence (must run AFTER the rollback above).
-            self._release_fiscal_number(reserved_fiscal_number)
+            # Never when HKA already authorized it: the number is used (#2355).
+            if accepted:
+                _logger.error('HKA authorized %s but saving the result failed: %s', self.name, e)
+            else:
+                self._release_fiscal_number(reserved_fiscal_number)
             raise UserError(str(e))
 
     def button_cancel_hka(self):
@@ -916,7 +939,7 @@ class AccountMove(models.Model):
         4. Default to '02' (Efectivo) as safe fallback
         
         When formaPagoFact is '99' (Otro), descFormaPago is required by DGI
-        and must be 4-50 characters.
+        and must be 10-100 characters.
         """
         forma_pago = hka_payment_type
         
@@ -939,11 +962,12 @@ class AccountMove(models.Model):
         # Build descFormaPago (only required when formaPagoFact = '99')
         desc_forma_pago = ''
         if forma_pago == '99':
-            desc = (payment_method_name or 'Otro metodo de pago')[:50]
-            # DGI requires minimum length for descFormaPago (at least 4 chars)
-            if len(desc) < 4:
-                desc = desc.ljust(4)
-            desc_forma_pago = desc
+            desc = (payment_method_name or '').strip() or 'Otro metodo de pago'
+            # DGI (dFormaPagoDesc) and HKA require 10 to 100 characters: "PayPal" was
+            # rejected. Do not pad with spaces, they may be trimmed before counting.
+            if len(desc) < 10:
+                desc = 'Pago con %s' % desc
+            desc_forma_pago = desc[:100].strip()
         
         return forma_pago, desc_forma_pago
 

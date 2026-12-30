@@ -1,16 +1,52 @@
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
 import zeep
+from zeep.transports import Transport
+import requests
+from urllib3.exceptions import NewConnectionError
 import logging
 import base64
 
 _logger = logging.getLogger(__name__)
+
+DEFAULT_REQUEST_TIMEOUT = 20  # seconds; override with isfehka.request_timeout (#2355)
+TOKEN_MASK = '***MASKED***'
+
+
+class HKAUnknownOutcomeError(UserError):
+    """The request may have reached HKA but no usable answer came back. HKA may have
+    registered the document, so the reserved fiscal number must not be handed to
+    another invoice (#2355)."""
+
+
+def _outcome_is_unknown(exc):
+    """True when `exc`, raised while calling Enviar, leaves the result in doubt."""
+    if isinstance(exc, (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError,
+                        requests.exceptions.ProxyError)):
+        return False  # the invoice never left this server
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        cause = exc.args[0] if exc.args else None
+        # Refused or name not resolved: not sent. Anything else (reset, closed): in doubt.
+        return not isinstance(getattr(cause, 'reason', None), NewConnectionError)
+    return isinstance(exc, (requests.exceptions.ReadTimeout,
+                            requests.exceptions.ChunkedEncodingError,
+                            zeep.exceptions.TransportError,
+                            zeep.exceptions.XMLSyntaxError))
+
 
 class HKAService(models.AbstractModel):
     _name = 'hka.service'
     _description = 'HKA Web Service Integration'
 
     name = fields.Char(string='Name', default='HKA Service')
+
+    def _get_request_timeout(self):
+        value = self.env['ir.config_parameter'].sudo().get_param('isfehka.request_timeout')
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return DEFAULT_REQUEST_TIMEOUT
+        return value if 5 <= value <= 300 else DEFAULT_REQUEST_TIMEOUT
 
     def get_client(self):
         """Get configured SOAP client for HKA service"""
@@ -20,7 +56,11 @@ class HKAService(models.AbstractModel):
             raise UserError(_('WSDL URL not configured. Please configure it in Electronic Invoice settings.'))
         
         try:
-            return zeep.Client(wsdl=wsdl_url)
+            # timeout = WSDL download, operation_timeout = every SOAP call. Without them a
+            # silent HKA blocks the request indefinitely (#2355).
+            timeout = self._get_request_timeout()
+            return zeep.Client(wsdl=wsdl_url,
+                               transport=Transport(timeout=timeout, operation_timeout=timeout))
         except Exception as e:
             _logger.error('Error creating SOAP client: %s', str(e))
             raise UserError(_('Could not connect to HKA service: %s') % str(e))
@@ -43,7 +83,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA RUC Verification Request: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'tipoRuc': tipo_ruc,
                     'ruc': ruc,
                 })
@@ -70,18 +110,37 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging (always log, but mask token for non-technical users)
             import json
             log_data = {
-                'tokenEmpresa': credentials['tokenEmpresa'] if self.env.user.has_group('base.group_no_one') else '***MASKED***',
+                'tokenEmpresa': TOKEN_MASK,
                 'documento': invoice_data
             }
             _logger.info('ISFEHKA Request Data: %s', json.dumps(log_data, indent=2, ensure_ascii=False, default=str))
 
             # Update request structure to match WSDL exactly
-            response = client.service.Enviar(
-                tokenEmpresa=credentials['tokenEmpresa'],
-                tokenPassword=credentials['tokenPassword'],
-                documento=invoice_data.get('documento', {})  # Get the documento object directly
-            )
+            try:
+                response = client.service.Enviar(
+                    tokenEmpresa=credentials['tokenEmpresa'],
+                    tokenPassword=credentials['tokenPassword'],
+                    documento=invoice_data.get('documento', {})  # Get the documento object directly
+                )
+            except Exception as e:
+                if _outcome_is_unknown(e):
+                    _logger.error('Invoice submission without a usable answer: %s', e)
+                    raise HKAUnknownOutcomeError(_('HKA no respondió al envío de la factura.')) from e
+                raise
             result = self._process_response(response)
+
+            # A fiscal invoice exists only if HKA returns a CUFE. HKA can answer codigo 201
+            # "Error al procesar solicitud" with cufe=None, which _process_response reads as
+            # success (#2355). Without a CUFE the send failed.
+            if result.get('success') and not (result.get('data') or {}).get('cufe'):
+                codigo = getattr(response, 'codigo', '?')
+                _logger.error('HKA Enviar returned codigo %s without CUFE: %s', codigo, result.get('message'))
+                result = {
+                    'success': False,
+                    'message': _('HKA no autorizó la factura (código %(codigo)s: %(msg)s) y no devolvió '
+                                 'CUFE. El documento no quedó registrado; puede reenviarse.',
+                                 codigo=codigo, msg=result.get('message') or '-'),
+                }
             
             # If invoice was sent successfully, get XML and PDF
             if result.get('success'):
@@ -100,10 +159,17 @@ class HKAService(models.AbstractModel):
                 if self.env.user.has_group('base.group_no_one'):
                     _logger.info('ISFEHKA Extracted Document Data for PDF/XML: %s', datos_documento)
                 
-                result['xml'] = self.get_xml_document(datos_documento)
-                result['pdf'] = self.get_pdf_document(datos_documento)
+                # Already authorized: a failed download must never look like a failed send.
+                for key, download in (('xml', self.get_xml_document), ('pdf', self.get_pdf_document)):
+                    try:
+                        result[key] = download(datos_documento)
+                    except Exception as e:
+                        _logger.error('HKA %s download failed after authorization: %s', key, e)
+                        result[key] = False
             
             return result
+        except HKAUnknownOutcomeError:
+            raise
         except Exception as e:
             _logger.error('Invoice submission error: %s', str(e))
             raise UserError(_('Error sending invoice: %s') % str(e))
@@ -117,7 +183,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA Cancel Request: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'documento': cancel_data
                 })
 
@@ -148,7 +214,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA PDF Request Data: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'datosDocumento': datos_documento
                 })
 
@@ -191,7 +257,7 @@ class HKAService(models.AbstractModel):
             # Log request data for debugging
             if self.env.user.has_group('base.group_no_one'):
                 _logger.info('ISFEHKA XML Request Data: %s', {
-                    'tokenEmpresa': credentials['tokenEmpresa'],
+                    'tokenEmpresa': TOKEN_MASK,
                     'datosDocumento': datos_documento
                 })
 
