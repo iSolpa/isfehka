@@ -357,6 +357,11 @@ class AccountMove(models.Model):
             self.env.cr.commit()
             raise UserError(msg) from e
         except Exception as e:
+            if accepted:
+                # HKA already authorized it: the number is used and this is not a failed
+                # send. Raising would make the callers mark it 'error' (#2355).
+                self._hka_keep_authorized(result['data'], self.numero_documento_fiscal, e)
+                return
             # In case of any other error, keep as draft and rollback
             self.write({
                 'hka_status': 'draft',  # Keep as draft instead of error
@@ -365,12 +370,28 @@ class AccountMove(models.Model):
             self.env.cr.rollback()  # Rollback transaction to ensure draft state
             # Return the reserved fiscal number to the pool so a rejected send does not
             # leave a permanent gap in the sequence (must run AFTER the rollback above).
-            # Never when HKA already authorized it: the number is used (#2355).
-            if accepted:
-                _logger.error('HKA authorized %s but saving the result failed: %s', self.name, e)
-            else:
-                self._release_fiscal_number(reserved_fiscal_number)
+            self._release_fiscal_number(reserved_fiscal_number)
             raise UserError(str(e))
+
+    def _hka_keep_authorized(self, data, number, error):
+        """A step failed after HKA authorized the invoice: keep it as sent, with its number
+        and CUFE, whatever was or was not saved before the failure (#2355)."""
+        self.ensure_one()
+        _logger.error('HKA authorized %s (number %s, CUFE %s) but a later step failed: %s',
+                      self.name, number, data.get('cufe'), error)
+        self.env.cr.rollback()
+        self.invalidate_recordset()
+        if self.hka_status == 'sent' and self.hka_cufe:
+            return
+        self.write({
+            'numero_documento_fiscal': number,
+            'hka_status': 'sent',
+            'hka_cufe': data.get('cufe', ''),
+            'hka_qr': data.get('qr', ''),
+            'hka_nro_protocolo_autorizacion': data.get('nroProtocoloAutorizacion', ''),
+            'hka_message': _('Documento autorizado por HKA, pero falló un paso posterior: %s', error),
+        })
+        self.env.cr.commit()
 
     def button_cancel_hka(self):
         """Open the cancellation reason wizard"""

@@ -50,7 +50,7 @@ class TestHkaUnknownOutcome(AccountTestInvoicingCommon):
         with patch.object(cls, '_validate_hka_data', return_value=True), \
                 patch.object(cls, '_prepare_hka_data', return_value=DOC), \
                 patch.object(self.Service, 'get_client', side_effect=get_client), \
-                patch.object(cr, 'commit'), patch.object(cr, 'rollback'):
+                patch.object(cr, 'commit', side_effect=self.env.flush_all), patch.object(cr, 'rollback'):
             try:
                 move._send_to_hka()
             except UserError as e:
@@ -106,11 +106,23 @@ class TestHkaUnknownOutcome(AccountTestInvoicingCommon):
         self.assertEqual(move.hka_cufe, 'FE-1')
         self.assertEqual(int(self._next()), before + 1)
 
-    def test_local_failure_after_authorization_keeps_the_number_used(self):
+    def test_failure_before_saving_the_cufe_is_still_sent(self):
         before = int(self._next())
         with patch.object(type(self.env['account.move']), '_parse_hka_datetime', side_effect=ValueError('x')):
-            _move, error = self._move_send(lambda *a: self._client(return_value=self._ok()))
-        self.assertTrue(error)
+            move, error = self._move_send(lambda *a: self._client(return_value=self._ok()))
+        self.assertFalse(error)
+        self.assertEqual((move.hka_status, move.hka_cufe), ('sent', 'FE-1'))
+        self.assertEqual(int(move.numero_documento_fiscal), before)
+        self.assertEqual(int(self._next()), before + 1)
+
+    def test_failure_after_saving_the_cufe_is_still_sent(self):
+        before = int(self._next())
+        with patch.object(type(self.env['account.move']), '_sync_cufe_to_pos_orders',
+                          create=True, side_effect=ValueError('x')):
+            move, error = self._move_send(lambda *a: self._client(return_value=self._ok()))
+        self.assertFalse(error)
+        self.assertEqual((move.hka_status, move.hka_cufe), ('sent', 'FE-1'))
+        self.assertTrue(move.hka_fecha_recepcion_dgi)
         self.assertEqual(int(self._next()), before + 1)
 
     def test_success_code_without_cufe_is_a_failure(self):
