@@ -45,7 +45,10 @@ class PosOrder(models.Model):
         if invoice:
             try:
                 # Set HKA fields from POS config if not already sent
-                if invoice.hka_status != 'sent':
+                # A number kept on a failed invoice means HKA may already have it: do not
+                # resend blindly, someone has to check first (#2355).
+                in_doubt = invoice.hka_status == 'error' and invoice.numero_documento_fiscal
+                if invoice.hka_status != 'sent' and not in_doubt:
                     invoice.write({
                         'tipo_documento': '04' if self.amount_total < 0 else self.config_id.hka_tipo_documento,
                         'naturaleza_operacion': '04' if self.amount_total < 0 else self.config_id.hka_naturaleza_operacion,

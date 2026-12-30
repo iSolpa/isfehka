@@ -216,6 +216,7 @@ class AccountMove(models.Model):
                 raise UserError(_('No se pudo obtener el próximo número fiscal.'))
             self.numero_documento_fiscal = reserved_fiscal_number
 
+        accepted_cufe = False
         try:
             hka_service = self.env['hka.service'].with_company(self.company_id)
             invoice_data = self._prepare_hka_data()
@@ -224,6 +225,7 @@ class AccountMove(models.Model):
             result = hka_service.send_invoice(invoice_data, skip_documents=skip_documents)
 
             if result['success']:
+                accepted_cufe = result['data'].get('cufe')
                 # CRITICAL: Save essential HKA data first - never rollback after HKA succeeds
                 try:
                     # Write critical fields that must be saved
@@ -319,6 +321,25 @@ class AccountMove(models.Model):
             self.env.cr.commit()
             raise UserError(msg)
         except Exception as e:
+            if accepted_cufe:
+                # HKA already authorized the invoice: its number is used and must never be
+                # released, whatever failed on our side afterwards (#2355).
+                number = reserved_fiscal_number or self.numero_documento_fiscal
+                _logger.error('HKA authorized %s (CUFE %s) but a later step failed: %s',
+                              number, accepted_cufe, e)
+                self.env.cr.rollback()
+                if self.hka_status == 'sent':
+                    return  # CUFE already committed; only a secondary step is missing
+                msg = _('HKA autorizó la factura con el número fiscal %(num)s (CUFE %(cufe)s), pero '
+                        'no se pudo guardar el resultado. No la reenvíe: use «Registrar documento HKA».',
+                        num=number, cufe=accepted_cufe)
+                self.write({
+                    'hka_status': 'error',
+                    'hka_message': msg,
+                    'numero_documento_fiscal': number,
+                })
+                self.env.cr.commit()
+                raise UserError(msg) from e
             # In case of any other error, keep as draft and rollback
             self.write({
                 'hka_status': 'draft',  # Keep as draft instead of error
@@ -834,7 +855,7 @@ class AccountMove(models.Model):
         4. Default to '02' (Efectivo) as safe fallback
         
         When formaPagoFact is '99' (Otro), descFormaPago is required by DGI
-        and must be 4-50 characters.
+        and must be 10-100 characters.
         """
         forma_pago = hka_payment_type
         
@@ -857,11 +878,12 @@ class AccountMove(models.Model):
         # Build descFormaPago (only required when formaPagoFact = '99')
         desc_forma_pago = ''
         if forma_pago == '99':
-            desc = (payment_method_name or 'Otro metodo de pago')[:50]
-            # DGI requires minimum length for descFormaPago (at least 4 chars)
-            if len(desc) < 4:
-                desc = desc.ljust(4)
-            desc_forma_pago = desc
+            desc = (payment_method_name or '').strip() or 'Otro metodo de pago'
+            # DGI (dFormaPagoDesc) and HKA require 10 to 100 characters. Do not pad with
+            # spaces, they may be trimmed before counting.
+            if len(desc) < 10:
+                desc = 'Pago con %s' % desc
+            desc_forma_pago = desc[:100].strip()
         
         return forma_pago, desc_forma_pago
 

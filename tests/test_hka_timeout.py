@@ -20,6 +20,7 @@ class TestHkaTimeout(AccountTestInvoicingCommon):
     @classmethod
     def setUpClass(cls, chart_template_ref=None):
         super().setUpClass(chart_template_ref=chart_template_ref)
+        cls.env.user.groups_id |= cls.env.ref('isfehka.group_isfehka_manager')
         cls.config = cls.env['isfehka.configuration'].create({
             'name': 'Timeout test',
             'token_empresa': TOKEN,
@@ -92,7 +93,8 @@ class TestHkaTimeout(AccountTestInvoicingCommon):
         self.assertFalse(result['success'])
 
     def test_code_200_with_cufe_is_a_success(self):
-        result = self._send_response(MagicMock(codigo='200', mensaje='ok', cufe='FE01200000', qr='https://qr'))
+        result = self._send_response(MagicMock(codigo='200', mensaje='ok', cufe='FE01200000', qr='https://qr',
+                                               infoRuc=None))
         self.assertTrue(result['success'])
         self.assertEqual(result['data']['cufe'], 'FE01200000')
 
@@ -113,8 +115,14 @@ class TestHkaTimeout(AccountTestInvoicingCommon):
                 patch.object(Config, 'release_reserved_number') as release, \
                 patch.object(cr, 'commit'), patch.object(cr, 'rollback'), \
                 patch.object(Config, 'get_and_increment_next_number', return_value='0000000100'):
-            with self.assertRaises(UserError):
+            # Not assertRaises: Odoo's version rolls back to a savepoint, which would undo
+            # the very writes checked below.
+            error = None
+            try:
                 move._send_to_hka()
+            except UserError as e:
+                error = e
+        self.assertTrue(error)
         release.assert_not_called()
         self.assertEqual(move.hka_status, 'error')
         self.assertEqual(move.numero_documento_fiscal, '0000000100')
